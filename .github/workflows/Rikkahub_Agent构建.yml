@@ -1,0 +1,217 @@
+name: 编译 Rikkahub_Agent 源码包
+
+# 用法：
+# 1. 把 Rikkahub_Agent.zip 直接提交进仓库（根目录即可，子目录也能自动找到）
+# 2. 把本文件放到 .github/workflows/ 下（文件名可改成纯英文，如 build.yml）
+# 3. Actions 里手动运行，build_type 选 debug（最快）或 release（可安装的正式包）
+# 4. 编译完在该次运行的 Artifacts 里下载 APK
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_type:
+        description: '构建类型：debug 免签名最快；release 出可安装包'
+        required: true
+        default: 'debug'
+        type: choice
+        options:
+          - debug
+          - release
+  push:
+    branches: [ main, master ]
+    paths:
+      - 'Rikkahub_Agent.zip'
+      - '.github/workflows/*.yml'
+
+env:
+  # push 触发时没有 inputs，统一回落到 debug
+  BUILD_TYPE: ${{ inputs.build_type || 'debug' }}
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+
+    steps:
+      - name: 检出仓库（拿到 Rikkahub_Agent.zip）
+        uses: actions/checkout@v4
+
+      - name: 解压源码包，并自动定位里面多套的那一层文件夹
+        shell: bash
+        run: |
+          set -euo pipefail
+          ZIP=$(find "$GITHUB_WORKSPACE" -type f -name 'Rikkahub_Agent.zip' -print -quit)
+          if [ -z "$ZIP" ]; then
+            echo "::error::仓库里没找到 Rikkahub_Agent.zip，请确认压缩包已提交进仓库（不是传到 Release）"
+            exit 1
+          fi
+          echo "找到压缩包：$ZIP"
+
+          TMP="$RUNNER_TEMP/rikkahub-unzip"
+          rm -rf "$TMP" "$GITHUB_WORKSPACE/app-src"
+          mkdir -p "$TMP"
+          unzip -q "$ZIP" -d "$TMP"
+          rm -rf "$TMP/__MACOSX"
+          find "$TMP" -name '.DS_Store' -delete || true
+
+          # zip 里可能还套着一层（甚至两层）文件夹：
+          # 从解压根向下最多探 4 层，找到同时含 gradlew 与 settings.gradle.kts 的目录
+          CAND="$TMP"
+          ROOT=""
+          for i in 1 2 3 4; do
+            if [ -f "$CAND/settings.gradle.kts" ] && [ -f "$CAND/gradlew" ]; then
+              ROOT="$CAND"
+              break
+            fi
+            NEXT=$(find "$CAND" -mindepth 1 -maxdepth 1 -type d ! -name '.*' -print -quit)
+            [ -z "$NEXT" ] && break
+            echo "  进入内层目录：${NEXT#"$TMP"/}"
+            CAND="$NEXT"
+          done
+
+          if [ -z "$ROOT" ]; then
+            echo "::error::没定位到源码根目录（需同时存在 gradlew 和 settings.gradle.kts），实际结构："
+            find "$TMP" -maxdepth 4 -type d || true
+            exit 1
+          fi
+
+          # 统一搬到固定路径 app-src，后续步骤就不用关心原来套了几层
+          mv "$ROOT" "$GITHUB_WORKSPACE/app-src"
+          chmod +x "$GITHUB_WORKSPACE/app-src/gradlew"
+          echo "源码根目录已固定为 app-src"
+          ls -1 "$GITHUB_WORKSPACE/app-src" | sed -n '1,25p' || true
+          test -f "$GITHUB_WORKSPACE/app-src/gradle/wrapper/gradle-wrapper.jar" \
+            || echo "::warning::缺少 gradle-wrapper.jar，Gradle Wrapper 可能会失败"
+
+      - name: 补上必需的 app/google-services.json
+        shell: bash
+        env:
+          GS_B64: ${{ secrets.GOOGLE_SERVICES_JSON_B64 }}
+        run: |
+          set -euo pipefail
+          DEST="$GITHUB_WORKSPACE/app-src/app/google-services.json"
+          if [ -n "$GS_B64" ]; then
+            echo "$GS_B64" | base64 -d > "$DEST"
+            echo "已使用 Secrets 中的 Firebase 配置"
+          else
+            # 占位配置只为让 com.google.gms.google-services 插件通过；
+            # 两个 client 分别对应正式包名与 debug 的 applicationIdSuffix=".debug"
+            cat > "$DEST" <<'JSON'
+          {
+            "project_info": {
+              "project_number": "000000000000",
+              "project_id": "rikkahub-agent-ci",
+              "storage_bucket": "rikkahub-agent-ci.appspot.com"
+            },
+            "client": [
+              {
+                "client_info": {
+                  "mobilesdk_app_id": "1:000000000000:android:0000000000000000",
+                  "android_client_info": { "package_name": "me.rerere.rikkahub" }
+                },
+                "api_key": [ { "current_key": "CI_PLACEHOLDER" } ]
+              },
+              {
+                "client_info": {
+                  "mobilesdk_app_id": "1:000000000000:android:1111111111111111",
+                  "android_client_info": { "package_name": "me.rerere.rikkahub.debug" }
+                },
+                "api_key": [ { "current_key": "CI_PLACEHOLDER" } ]
+              }
+            ],
+            "configuration_version": "1"
+          }
+          JSON
+            echo "未配置 Secret，已写入占位 Firebase 配置（Analytics/Crashlytics 不可用，但不影响编译）"
+          fi
+
+      - name: 准备 JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: 准备 Gradle（带依赖缓存）
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: 接受 Android SDK 许可并补齐 API 37
+        shell: bash
+        run: |
+          set -euo pipefail
+          SDKMGR=$(command -v sdkmanager || echo "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager")
+          if [ -x "$SDKMGR" ]; then
+            yes | "$SDKMGR" --licenses > /dev/null || true
+            "$SDKMGR" "platforms;android-37" "build-tools;37.0.0" > /dev/null || true
+          else
+            echo "::warning::没找到 sdkmanager，交给 AGP 自行下载 SDK 组件"
+          fi
+
+      # web-ui 是 React 前端，若 Gradle 任务不触发前端构建，下面两步可整段删掉
+      - name: 可选：前端工具链 Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+      - name: 可选：前端工具链 pnpm / bun
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm install -g pnpm > /dev/null
+          curl -fsSL https://bun.sh/install | bash > /dev/null || true
+          echo "$HOME/.bun/bin" >> "$GITHUB_PATH"
+
+      - name: 准备 release 签名密钥与 local.properties
+        if: ${{ env.BUILD_TYPE == 'release' }}
+        shell: bash
+        env:
+          KS_B64: ${{ secrets.SIGNING_KEYSTORE_B64 }}
+          STORE_PW: ${{ secrets.SIGNING_STORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.SIGNING_KEY_ALIAS }}
+          KEY_PW: ${{ secrets.SIGNING_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          ROOT="$GITHUB_WORKSPACE/app-src"
+          if [ -n "$KS_B64" ] && [ -n "$STORE_PW" ] && [ -n "$KEY_ALIAS" ] && [ -n "$KEY_PW" ]; then
+            echo "$KS_B64" | base64 -d > "$ROOT/ci-release.jks"
+            PW="$STORE_PW"; ALIAS="$KEY_ALIAS"; KP="$KEY_PW"
+            echo "已使用 Secrets 中的签名密钥"
+          else
+            keytool -genkeypair -v -keystore "$ROOT/ci-release.jks" \
+              -alias rikkahub-ci -keyalg RSA -keysize 2048 -validity 10000 \
+              -storepass android -keypass android \
+              -dname "CN=Rikkahub Agent CI, OU=CI, O=Self, L=NA, S=NA, C=CN" > /dev/null 2>&1
+            PW="android"; ALIAS="rikkahub-ci"; KP="android"
+            echo "未配置签名 Secrets，已生成一次性自签密钥（仅供 CI 安装测试，别拿来正式发布）"
+          fi
+          # storeFile 用绝对路径，避开 Gradle file() 相对 app/ 目录的歧义
+          cat > "$ROOT/local.properties" <<EOF
+          storeFile=$ROOT/ci-release.jks
+          storePassword=$PW
+          keyAlias=$ALIAS
+          keyPassword=$KP
+          EOF
+
+      - name: 编译 APK
+        working-directory: app-src
+        shell: bash
+        run: |
+          set -euo pipefail
+          chmod +x ./gradlew
+          if [ "$BUILD_TYPE" = "release" ]; then
+            ./gradlew assembleRelease --no-daemon --stacktrace
+          else
+            ./gradlew assembleDebug --no-daemon --stacktrace
+          fi
+
+      - name: 列出产物
+        shell: bash
+        run: |
+          find "$GITHUB_WORKSPACE/app-src/app/build/outputs/apk" -name '*.apk' \
+            -printf '%p  %s bytes\n' || true
+
+      - name: 上传 APK 产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: Rikkahub_Agent-${{ inputs.build_type || 'debug' }}-${{ github.run_number }}
+          path: app-src/app/build/outputs/apk/**/*.apk
+          if-no-files-found: error
+          retention-days: 14
