@@ -1,0 +1,245 @@
+# =============================================================================
+# GG Chat —— 从「源码压缩包」编译 Android APK
+#
+# 仓库里只需要两个东西（注意：build.yml 不要放进 zip 里！）：
+#   your-repo/
+#   ├── .github/workflows/build.yml   ← 本文件，必须放在仓库的这个路径
+#   └── ggchat-main.zip              ← 你上传的压缩包（原样，不要先解压）
+#
+# zip 里面套一层文件夹（ggchat-main/...）也没关系，脚本会自己找 gradlew。
+# =============================================================================
+
+name: 编译 GG Chat APK
+
+on:
+  # 上传 / 更新压缩包或本脚本时自动构建
+  push:
+    branches: [main, master]
+    paths:
+      - 'ggchat-main.zip'
+      - '.github/workflows/build.yml'
+  # 也可在 Actions 页面手动点「Run workflow」
+  workflow_dispatch:
+    inputs:
+      build_type:
+        description: '构建类型（both = debug + release 都出）'
+        required: true
+        default: 'both'
+        type: choice
+        options:
+          - debug
+          - release
+          - both
+      run_tests:
+        description: '先跑单元测试（失败即终止）'
+        required: true
+        default: true
+        type: boolean
+      version_name:
+        description: '覆盖 versionName（留空则用项目里的 1.0.3）'
+        required: false
+        default: ''
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  ZIP_NAME: ggchat-main.zip
+  EXTRACT_DIR: extracted
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      # ---------------------------------------------------------------------
+      # 1. 解压 + 定位工程根目录
+      # ---------------------------------------------------------------------
+      - name: 检出仓库
+        uses: actions/checkout@v4
+
+      - name: 解压源码包并定位 Gradle 工程根目录
+        shell: bash
+        run: |
+          set -euo pipefail
+          ZIP_PATH="$GITHUB_WORKSPACE/$ZIP_NAME"
+          if [ ! -f "$ZIP_PATH" ]; then
+            echo "::error::仓库根目录找不到 $ZIP_NAME。请确认压缩包是作为【文件】直接上传的，不要先解压再传。"
+            exit 1
+          fi
+          echo "压缩包：$ZIP_PATH（$(du -h "$ZIP_PATH" | cut -f1)）"
+
+          rm -rf "$GITHUB_WORKSPACE/$EXTRACT_DIR"
+          mkdir -p "$GITHUB_WORKSPACE/$EXTRACT_DIR"
+
+          # 用 Python zipfile 解压，而不是 unzip：
+          # zipfile 不恢复 mtime / 权限位，可避开某些容器里 unzip 报
+          # "cannot set modif./access times ... Operation not permitted" 并以非零码退出的问题。
+          python3 -c "import zipfile,sys; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])" \
+            "$ZIP_PATH" "$GITHUB_WORKSPACE/$EXTRACT_DIR"
+
+          # zip 里套了一层 ggchat-main/（甚至更多层）：直接找 gradlew 所在目录，
+          # 不硬编码文件夹名，改名叫别的也照样能编。
+          GRADLEW="$(find "$GITHUB_WORKSPACE/$EXTRACT_DIR" -type f -name gradlew -print -quit)"
+          if [ -z "$GRADLEW" ] || [ ! -f "$(dirname "$GRADLEW")/settings.gradle.kts" ]; then
+            echo "::error::解压后没找到带 gradlew + settings.gradle.kts 的工程目录，实际结构："
+            find "$GITHUB_WORKSPACE/$EXTRACT_DIR" -maxdepth 3 -type d | head -40 || true
+            exit 1
+          fi
+          PROJECT_DIR="$(dirname "$GRADLEW")"
+          echo "工程根目录：$PROJECT_DIR"
+
+          # zipfile 不保留可执行位；再顺手干掉可能的 CRLF
+          #（项目 .gitattributes 也专门写了：*.sh 必须 LF，否则 /system/bin/sh not found）
+          chmod +x "$PROJECT_DIR/gradlew"
+          sed -i 's/\r$//' "$PROJECT_DIR/gradlew"
+
+          # 每个 step 是独立 shell，写进 GITHUB_ENV 后续步骤才能复用
+          echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
+          echo "--- Gradle Wrapper ---"
+          grep distributionUrl "$PROJECT_DIR/gradle/wrapper/gradle-wrapper.properties" || true
+
+      # ---------------------------------------------------------------------
+      # 2. 工具链：JDK 17（AGP 8.7.3 / Kotlin 2.0.21 / sourceCompatibility 17）
+      # ---------------------------------------------------------------------
+      - name: 准备 JDK 17 与 Gradle 缓存
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: gradle          # 解压之后才执行，能扫到 *.gradle.kts / wrapper 配置
+
+      - name: 准备 Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: 安装 compileSdk 36 所需组件
+        shell: bash
+        run: |
+          set -euo pipefail
+          # compileSdk = 36；AGP 8.7.3 会自己拉 build-tools，这里一并装上更稳
+          sdkmanager --install "platforms;android-36" "build-tools;35.0.0" "platform-tools" > /dev/null
+          sdkmanager --list_installed | grep -E "android-36|build-tools;35" || true
+
+      # ---------------------------------------------------------------------
+      # 3. CI 环境适配（只改工作副本，不动你 zip 里的源码）
+      # ---------------------------------------------------------------------
+      - name: 放宽 Gradle 内存参数
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$PROJECT_DIR"
+          # 项目 gradle.properties 是为低内存机器钉死的 768m + Kotlin in-process；
+          # runner 有 7GB，放宽以免 Compose 编译 / R8 阶段 OOM。
+          sed -i 's/^org.gradle.jvmargs=.*/org.gradle.jvmargs=-Xmx4g -XX:MaxMetaspaceSize=1g -Dfile.encoding=UTF-8/' gradle.properties
+          sed -i 's/^kotlin.daemon.jvmargs=.*/kotlin.daemon.jvmargs=-Xmx2g -Dfile.encoding=UTF-8/' gradle.properties
+          grep -E '^(org.gradle.jvmargs|kotlin.daemon.jvmargs)' gradle.properties
+
+      - name: '可选：注入 release 签名（配了 Secrets 才生效）'
+        shell: bash
+        env:
+          SIGNING_KEYSTORE_BASE64: ${{ secrets.SIGNING_KEYSTORE_BASE64 }}
+          SIGNING_STORE_PASSWORD: ${{ secrets.SIGNING_STORE_PASSWORD }}
+          SIGNING_KEY_ALIAS: ${{ secrets.SIGNING_KEY_ALIAS }}
+          SIGNING_KEY_PASSWORD: ${{ secrets.SIGNING_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          cd "$PROJECT_DIR"
+          if [ -n "$SIGNING_KEYSTORE_BASE64" ] && [ -n "$SIGNING_STORE_PASSWORD" ] \
+             && [ -n "$SIGNING_KEY_ALIAS" ] && [ -n "$SIGNING_KEY_PASSWORD" ]; then
+            printf '%s' "$SIGNING_KEYSTORE_BASE64" | base64 -d > app/keystore.jks
+            # build.gradle.kts 用 rootProject.file("keystore.properties") 读这份配置；
+            # storeFile 由 file(...) 相对 :app 模块解析，所以这里直接写绝对路径最省心。
+            {
+              echo "storeFile=$PROJECT_DIR/app/keystore.jks"
+              echo "storePassword=$SIGNING_STORE_PASSWORD"
+              echo "keyAlias=$SIGNING_KEY_ALIAS"
+              echo "keyPassword=$SIGNING_KEY_PASSWORD"
+            } > keystore.properties
+            echo "已注入 release 签名配置"
+          else
+            echo "未配置签名 Secrets：按项目默认逻辑装配（release 产出未签名包，可直接装的是 debug 包）"
+          fi
+
+      # ---------------------------------------------------------------------
+      # 4. 编译
+      # ---------------------------------------------------------------------
+      - name: 执行单元测试与打包
+        shell: bash
+        env:
+          # push 触发时 inputs.* 为空，用 bash 的 :- 兜默认值；
+          # 不写成 ${{ inputs.run_tests || 'true' }}，否则手动选 false 会被表达式吞掉。
+          BUILD_TYPE: ${{ inputs.build_type }}
+          RUN_TESTS: ${{ inputs.run_tests }}
+          VERSION_NAME: ${{ inputs.version_name }}
+        run: |
+          set -euo pipefail
+          cd "$PROJECT_DIR"
+          BUILD_TYPE="${BUILD_TYPE:-both}"
+          RUN_TESTS="${RUN_TESTS:-true}"
+          VERSION_NAME="${VERSION_NAME:-}"
+
+          ARGS=(--no-daemon --stacktrace --console=plain)
+          if [ -n "$VERSION_NAME" ]; then
+            ARGS+=("-PversionName=$VERSION_NAME")
+          fi
+
+          TASKS=()
+          if [ "$RUN_TESTS" = "true" ]; then
+            TASKS+=(testDebugUnitTest)
+          fi
+          case "$BUILD_TYPE" in
+            debug)   TASKS+=(assembleDebug) ;;
+            release) TASKS+=(assembleRelease) ;;
+            both)    TASKS+=(assembleDebug assembleRelease) ;;
+            *)       echo "::error::未知 build_type=$BUILD_TYPE"; exit 1 ;;
+          esac
+
+          echo "Gradle 任务：${TASKS[*]}"
+          ./gradlew "${ARGS[@]}" "${TASKS[@]}"
+
+      # ---------------------------------------------------------------------
+      # 5. 产物
+      # ---------------------------------------------------------------------
+      - name: 收集 APK
+        shell: bash
+        run: |
+          set -euo pipefail
+          OUT="$GITHUB_WORKSPACE/apk-output"
+          rm -rf "$OUT" && mkdir -p "$OUT"
+          find "$PROJECT_DIR/app/build/outputs/apk" -type f -name '*.apk' \
+            -print -exec cp {} "$OUT/" \;
+          if [ -z "$(ls -A "$OUT")" ]; then
+            echo "::error::没有产出任何 APK，请往上翻 Gradle 日志"
+            exit 1
+          fi
+          {
+            echo "commit = ${{ github.sha }}"
+            echo "run    = ${{ github.run_id }}"
+            echo "built  = $(date -u '+%Y-%m-%d %H:%M:%S UTC')"
+            echo "zip    = $ZIP_NAME"
+            echo "tip    = release 未签名时，请直接安装 debug 包或配置签名 Secrets"
+          } > "$OUT/build-info.txt"
+          ls -lh "$OUT"
+
+      - name: 上传 APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: ggchat-apk-${{ github.run_number }}
+          path: apk-output/
+          retention-days: 30
+          if-no-files-found: error
+
+      - name: 上传测试报告（失败时也能看）
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ggchat-test-report-${{ github.run_number }}
+          path: extracted/**/app/build/reports/tests/
+          retention-days: 14
+          if-no-files-found: ignore
