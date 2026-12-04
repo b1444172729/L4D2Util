@@ -1,0 +1,205 @@
+# ggchat / dsgoog —— GitHub Actions 编译脚本
+#
+# 仓库里必须有两个「真实文件」（GitHub 不会自动解压 zip，也不会读取 zip 内部的 workflow）：
+#   1. ggchat-main.zip                 源码包，内部套一层 ggchat-main/ 文件夹
+#   2. .github/workflows/build.yml    本文件，第一次在网页上 Add file → Create new file 粘贴即可
+# 之后只要上传/更新 ggchat-main.zip 就会自动编译；想更新脚本请直接改仓库里这份 yml。
+# 把 yml 也复制一份进 zip（ggchat-main/.github/workflows/build.yml）做备份没问题，但仓库里那份不能省。
+
+name: 编译 ggchat APK
+
+on:
+  # 只在源码压缩包变动时触发；只改本 workflow 不重复跑，下次传 zip 会自动用新版
+  push:
+    paths:
+      - '*.zip'
+      - '**/*.zip'
+  workflow_dispatch:
+    inputs:
+      build_type:
+        description: '构建类型（both = debug + release）'
+        required: true
+        default: 'both'
+        type: choice
+        options: [debug, release, both]
+      run_tests:
+        description: '顺便跑单元测试'
+        required: false
+        default: false
+        type: boolean
+      make_release:
+        description: '把 APK 发到 GitHub Release'
+        required: false
+        default: false
+        type: boolean
+      release_tag:
+        description: 'Release 标签（留空用 v + 版本号）'
+        required: false
+        default: ''
+        type: string
+
+concurrency:
+  group: ggchat-build-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      BUILD_TYPE: ${{ github.event.inputs.build_type || 'both' }}
+      RUN_TESTS: ${{ github.event.inputs.run_tests || 'false' }}
+      MAKE_RELEASE: ${{ github.event.inputs.make_release || 'false' }}
+
+    steps:
+      # 1) 先解压压缩包，再定位工程根（兼容 zip 里套一层/两层文件夹）
+      - name: 检出仓库
+        uses: actions/checkout@v4
+
+      - name: 解压源码压缩包并定位工程根目录
+        id: locate
+        shell: bash
+        run: |
+          set -euo pipefail
+          ZIP=""
+          if [ -f "ggchat-main.zip" ]; then
+            ZIP="ggchat-main.zip"
+          else
+            ZIP="$(find . -path ./.git -prune -o -name '*.zip' -type f -print | head -n 1 || true)"
+          fi
+          if [ -z "$ZIP" ] || [ ! -f "$ZIP" ]; then
+            echo "::error::没找到源码压缩包。请把工程压成 ggchat-main.zip（内部保留一层 ggchat-main/ 文件夹）上传到仓库。"
+            exit 1
+          fi
+          echo "使用压缩包：$ZIP"
+          rm -rf _build_src
+          mkdir -p _build_src
+          unzip -q -o "$ZIP" -d _build_src
+
+          SETTINGS="$(find _build_src -maxdepth 5 -type f -name 'settings.gradle.kts' -print | head -n 1 || true)"
+          if [ -z "$SETTINGS" ]; then
+            echo "::error::解压后找不到 settings.gradle.kts，请检查压缩包结构："
+            find _build_src -maxdepth 2 -print | head -n 40
+            exit 1
+          fi
+          SRC="$(dirname "$SETTINGS")"
+          echo "工程根目录：$SRC"
+          echo "src=$SRC" >> "$GITHUB_OUTPUT"
+          chmod +x "$SRC/gradlew"
+
+          # 压缩包里可能夹带开发机专用配置，删掉，改用 runner 的 ANDROID_HOME / 环境变量
+          rm -f "$SRC/local.properties" "$SRC/keystore.properties"
+
+          # 版本号与 app/build.gradle.kts 保持同一来源：根目录 latest.json
+          V="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1])).get("versionName","dev"))' "$SRC/latest.json" 2>/dev/null || echo dev)"
+          echo "version=$V" >> "$GITHUB_OUTPUT"
+
+          if [ -f "$SRC/.github/workflows/build.yml" ]; then
+            echo "::notice::压缩包内也带了 workflow 文件；GitHub 只识别仓库里的 .github/workflows/build.yml，改脚本请直接改仓库那份。"
+          fi
+
+      # 2) 工具链：Gradle 8.9 / AGP 8.7.3 要 JDK 17；compileSdk 36 要 platform 36
+      - name: 准备 JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: gradle
+          cache-dependency-path: |
+            **/*.gradle*
+            **/gradle-wrapper.properties
+
+      - name: 准备 Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: 安装 platform / build-tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          if [ ! -x "$SDKMANAGER" ]; then SDKMANAGER="$(command -v sdkmanager)"; fi
+          yes | "$SDKMANAGER" --licenses >/dev/null 2>&1 || true
+          "$SDKMANAGER" --install "platforms;android-36" "build-tools;36.0.0" "platform-tools" >/dev/null
+          "$SDKMANAGER" --list_installed | grep -E 'android-36|36\.0\.0' || true
+
+      # 3) 编译（release 不带正式签名时产出 unsigned，下面统一签成可安装包）
+      - name: 编译 Debug
+        if: ${{ env.BUILD_TYPE != 'release' }}
+        working-directory: ${{ steps.locate.outputs.src }}
+        run: ./gradlew --no-daemon --stacktrace assembleDebug
+
+      - name: 编译 Release
+        if: ${{ env.BUILD_TYPE != 'debug' }}
+        working-directory: ${{ steps.locate.outputs.src }}
+        run: ./gradlew --no-daemon --stacktrace :app:assembleRelease
+
+      - name: 单元测试（可选）
+        if: ${{ env.RUN_TESTS == 'true' }}
+        working-directory: ${{ steps.locate.outputs.src }}
+        run: ./gradlew --no-daemon testDebugUnitTest
+
+      # 4) 汇总 APK
+      - name: 收集并签名 APK
+        id: apk
+        shell: bash
+        env:
+          V: ${{ steps.locate.outputs.version }}
+          SRC: ${{ steps.locate.outputs.src }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          DEBUG_APK="$(find "$SRC/app/build/outputs/apk/debug" -name '*.apk' -type f 2>/dev/null | head -n 1 || true)"
+          if [ -n "$DEBUG_APK" ]; then
+            cp "$DEBUG_APK" "dist/ggchat-${V}-debug.apk"
+          fi
+          REL_APK="$(find "$SRC/app/build/outputs/apk/release" -name '*.apk' -type f 2>/dev/null | head -n 1 || true)"
+          if [ -n "$REL_APK" ]; then
+            if [[ "$REL_APK" == *unsigned* ]]; then
+              # 没有 keystore.properties 时 AGP 产出 unsigned；用调试证书签成能直接安装的包
+              if [ ! -f "$HOME/.android/debug.keystore" ]; then
+                mkdir -p "$HOME/.android"
+                keytool -genkeypair -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 10000 \
+                  -keystore "$HOME/.android/debug.keystore" -storepass android -keypass android \
+                  -dname "CN=Android Debug,O=Android,C=US" >/dev/null 2>&1
+              fi
+              BT="$(find "$ANDROID_HOME/build-tools" -maxdepth 1 -type d -name '3*' | sort -V | tail -n 1)"
+              cp "$REL_APK" /tmp/ggchat-unsigned.apk
+              "$BT/zipalign" -f -p 4 /tmp/ggchat-unsigned.apk /tmp/ggchat-aligned.apk
+              "$BT/apksigner" sign --ks "$HOME/.android/debug.keystore" \
+                --ks-pass pass:android --key-pass pass:android \
+                --out "dist/ggchat-${V}-release.apk" /tmp/ggchat-aligned.apk
+              echo "::notice::Release 未配置正式签名，已用调试证书签名（仅自测用；正式发布请注入 keystore）。"
+            else
+              cp "$REL_APK" "dist/ggchat-${V}-release.apk"
+            fi
+          fi
+          echo "version=$V" >> "$GITHUB_OUTPUT"
+          ls -lh dist/
+          if ! ls dist/*.apk >/dev/null 2>&1; then
+            echo "::error::没有产出任何 APK，请查看上面的 Gradle 日志。"
+            exit 1
+          fi
+
+      - name: 上传 APK 到 Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ggchat-${{ steps.apk.outputs.version }}-${{ github.run_number }}
+          path: dist/*.apk
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: 发布到 GitHub Release（可选）
+        if: ${{ env.MAKE_RELEASE == 'true' }}
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.event.inputs.release_tag || format('v{0}', steps.apk.outputs.version) }}
+          name: ggchat ${{ steps.apk.outputs.version }}
+          body: |
+            由 GitHub Actions 自动编译（run #${{ github.run_number }}）。
+            - debug：调试签名，可直接安装
+            - release：未配置正式 keystore 时为调试证书签名
+          files: dist/*.apk
+          fail_on_unmatched_files: true
